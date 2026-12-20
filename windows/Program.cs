@@ -1,15 +1,14 @@
 using System;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using iMobileDevice;
-using iMobileDevice.Usbmuxd;
 
 namespace WinMirror60;
 
@@ -20,14 +19,11 @@ public class MainForm : Form
     private Button rotateBtn;
     private Panel videoHost;
     private Process? ffplayProc;
-    private TcpListener? localProxy;
     private int rotationAngle = 0;
     private CancellationTokenSource? cts;
 
     public MainForm()
     {
-        NativeLibraries.Load();
-
         Text = "WinMirror60 — iOS USB 60FPS Receiver";
         Size = new Size(460, 820);
         BackColor = Color.FromArgb(18, 18, 22);
@@ -127,28 +123,21 @@ public class MainForm : Form
 
         await Task.Run(async () =>
         {
-            var usbmuxd = LibiMobileDevice.Instance.Usbmuxd;
             byte[] lenBuf = new byte[4];
 
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    int count = 0;
-                    usbmuxd.usbmuxd_get_device_list(out var devices, ref count);
-                    if (count == 0)
+                    int deviceId = await FindConnectedUsbDeviceIdAsync(token);
+                    if (deviceId <= 0)
                     {
-                        usbmuxd.usbmuxd_device_list_free(devices);
                         await Task.Delay(500, token);
                         continue;
                     }
 
-                    var dev = Marshal.PtrToStructure<UsbmuxdDeviceInfo>(devices);
-                    uint handle = dev.handle;
-                    usbmuxd.usbmuxd_device_list_free(devices);
-
-                    int sfd = usbmuxd.usbmuxd_connect(handle, 2345);
-                    if (sfd < 0)
+                    using var muxClient = await ConnectToDevicePortAsync(deviceId, 2345, token);
+                    if (muxClient == null)
                     {
                         await Task.Delay(500, token);
                         continue;
@@ -157,53 +146,145 @@ public class MainForm : Form
                     Invoke(() =>
                     {
                         statusLabel.ForeColor = Color.LightGreen;
-                        statusLabel.Text = "USB LIVE • 60 FPS Hardware Stream";
+                        statusLabel.Text = $"USB LIVE (Device #{deviceId}) • 60 FPS Stream";
                     });
 
+                    var netStream = muxClient.GetStream();
                     var stdin = ffplayProc!.StandardInput.BaseStream;
 
                     while (!token.IsCancellationRequested)
                     {
-                        if (!RecvExact(usbmuxd, sfd, lenBuf, 4)) break;
-                        int packetLen = (lenBuf[0] << 24) | (lenBuf[1] << 16) | (lenBuf[2] << 8) | lenBuf[3];
+                        await ReadExactAsync(netStream, lenBuf, 4, token);
+                        int packetLen = BinaryPrimitives.ReadInt32BigEndian(lenBuf);
                         if (packetLen <= 0 || packetLen > 10_000_000) continue;
 
                         byte[] payload = new byte[packetLen];
-                        if (!RecvExact(usbmuxd, sfd, payload, packetLen)) break;
+                        await ReadExactAsync(netStream, payload, packetLen, token);
 
                         await stdin.WriteAsync(payload, token);
                         await stdin.FlushAsync(token);
                     }
-
-                    usbmuxd.usbmuxd_disconnect(sfd);
                 }
                 catch
                 {
+                    Invoke(() =>
+                    {
+                        statusLabel.ForeColor = Color.Gold;
+                        statusLabel.Text = "Waiting for iPhone USB broadcast...";
+                    });
                     await Task.Delay(500, token);
                 }
             }
         }, token);
     }
 
-    private static bool RecvExact(IUsbmuxdApi api, int sfd, byte[] buffer, int length)
+    private static async Task<int> FindConnectedUsbDeviceIdAsync(CancellationToken token)
     {
-        int total = 0;
-        while (total < length)
+        using var client = new TcpClient();
+        await client.ConnectAsync("127.0.0.1", 27015, token);
+        var stream = client.GetStream();
+
+        string listPlist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>MessageType</key>
+                <string>ListDevices</string>
+                <key>ClientVersionString</key>
+                <string>WinMirror60</string>
+                <key>ProgName</key>
+                <string>WinMirror60</string>
+            </dict>
+            </plist>
+            """;
+
+        await SendMuxPacketAsync(stream, 1, listPlist, token);
+        string response = await ReadMuxPlistAsync(stream, token);
+
+        var match = Regex.Match(response, @"<key>DeviceID</key>\s*<integer>(\d+)</integer>");
+        return match.Success ? int.Parse(match.Groups[1].Value) : -1;
+    }
+
+    private static async Task<TcpClient?> ConnectToDevicePortAsync(int deviceId, ushort port, CancellationToken token)
+    {
+        var client = new TcpClient { NoDelay = true };
+        await client.ConnectAsync("127.0.0.1", 27015, token);
+        var stream = client.GetStream();
+
+        ushort portNetworkOrder = (ushort)((port >> 8) | (port << 8));
+        string connectPlist = $"""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>MessageType</key>
+                <string>Connect</string>
+                <key>ClientVersionString</key>
+                <string>WinMirror60</string>
+                <key>ProgName</key>
+                <string>WinMirror60</string>
+                <key>DeviceID</key>
+                <integer>{deviceId}</integer>
+                <key>PortNumber</key>
+                <integer>{portNetworkOrder}</integer>
+            </dict>
+            </plist>
+            """;
+
+        await SendMuxPacketAsync(stream, 2, connectPlist, token);
+        string response = await ReadMuxPlistAsync(stream, token);
+
+        if (response.Contains("<key>Number</key>") && response.Contains("<integer>0</integer>"))
         {
-            uint recvBytes = 0;
-            byte[] chunk = new byte[length - total];
-            var err = api.usbmuxd_recv(sfd, chunk, (uint)chunk.Length, ref recvBytes);
-            if (err != UsbmuxdError.Success || recvBytes == 0) return false;
-            Buffer.BlockCopy(chunk, 0, buffer, total, (int)recvBytes);
-            total += (int)recvBytes;
+            return client;
         }
-        return true;
+
+        client.Dispose();
+        return null;
+    }
+
+    private static async Task SendMuxPacketAsync(NetworkStream stream, uint tag, string xml, CancellationToken token)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(xml);
+        byte[] header = new byte[16];
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), (uint)(16 + body.Length));
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4, 4), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), 8);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12, 4), tag);
+
+        await stream.WriteAsync(header, token);
+        await stream.WriteAsync(body, token);
+        await stream.FlushAsync(token);
+    }
+
+    private static async Task<string> ReadMuxPlistAsync(NetworkStream stream, CancellationToken token)
+    {
+        byte[] header = new byte[16];
+        await ReadExactAsync(stream, header, 16, token);
+        int totalLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4));
+        int bodyLen = totalLen - 16;
+        if (bodyLen <= 0) return string.Empty;
+
+        byte[] body = new byte[bodyLen];
+        await ReadExactAsync(stream, body, bodyLen, token);
+        return Encoding.UTF8.GetString(body);
+    }
+
+    private static async Task ReadExactAsync(NetworkStream stream, byte[] buffer, int count, CancellationToken token)
+    {
+        int offset = 0;
+        while (offset < count)
+        {
+            int read = await stream.ReadAsync(buffer.AsMemory(offset, count - offset), token);
+            if (read == 0) throw new EndOfStreamException();
+            offset += read;
+        }
     }
 
     private void CleanupProcesses()
     {
         cts?.Cancel();
-        try { localProxy?.Stop(); } catch { }
         try { ffplayProc?.Kill(true); } catch { }
     }
 
