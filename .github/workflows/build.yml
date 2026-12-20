@@ -71,14 +71,14 @@ jobs:
       - name: Bundle ffplay & libimobiledevice (iproxy)
         shell: pwsh
         run: |
-          # Download FFmpeg Essentials (for ffplay.exe)
-          Invoke-WebRequest -Uri "https://gyan.dev" -OutFile "ffmpeg.zip"
-          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_ext"
-          $ffplay = Get-ChildItem -Path "ffmpeg_ext" -Filter "ffplay.exe" -Recurse | Select-Object -First 1
-          Copy-Item $ffplay.FullName -Destination "dist/WinMirror60/ffplay.exe"
+          # Install FFmpeg via Chocolatey and copy ffplay.exe
+          choco install ffmpeg-full -y --no-progress
+          $ffplay = Get-Command ffplay.exe | Select-Object -ExpandProperty Source
+          Copy-Item $ffplay -Destination "dist/WinMirror60/ffplay.exe"
 
           # Download libimobiledevice Windows build (for iproxy.exe + DLLs)
-          $release = Invoke-RestMethod -Uri "https://github.com"
+          $apiUrl = "https://github.com"
+          $release = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "GitHub-Actions" }
           $asset = $release.assets | Where-Object { $_.name -like "*win-x64.zip" } | Select-Object -First 1
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "imobile.zip"
           Expand-Archive -Path "imobile.zip" -DestinationPath "dist/WinMirror60" -Force
@@ -90,3 +90,4 @@ jobs:
         with:
           name: WinMirror60-Windows-x64
           path: WinMirror60-Windows-x64.zip
+
