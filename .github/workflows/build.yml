@@ -71,15 +71,15 @@ jobs:
       - name: Bundle ffplay & libimobiledevice (iproxy)
         shell: pwsh
         run: |
-          # 1. Install FFmpeg and copy the real standalone ffplay.exe (not the Chocolatey shim)
+          # 1. Install FFmpeg via Chocolatey and copy standalone ffplay.exe
           choco install ffmpeg-full -y --no-progress
           $realFfplay = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg-full\tools" -Filter "ffplay.exe" -Recurse | Select-Object -First 1
           Copy-Item $realFfplay.FullName -Destination "dist/WinMirror60/ffplay.exe"
 
-          # 2. Install libimobiledevice via Chocolatey and copy iproxy.exe + all required DLLs
-          choco install libimobiledevice -y --no-progress
-          $libTools = "C:\ProgramData\chocolatey\lib\libimobiledevice\tools"
-          Get-ChildItem -Path $libTools -Recurse -Include "*.exe","*.dll" | Copy-Item -Destination "dist/WinMirror60/" -Force
+          # 2. Download official iMobileDevice-net NuGet package (contains iproxy.exe + win-x64 DLLs)
+          Invoke-WebRequest -Uri "https://nuget.org" -OutFile "imobile.zip"
+          Expand-Archive -Path "imobile.zip" -DestinationPath "imobile_ext" -Force
+          Get-ChildItem -Path "imobile_ext\runtimes\win-x64\native" -Include "*.exe","*.dll" -Recurse | Copy-Item -Destination "dist/WinMirror60/" -Force
 
           # 3. Package portable Windows ZIP
           Compress-Archive -Path "dist/WinMirror60/*" -DestinationPath "WinMirror60-Windows-x64.zip" -Force
