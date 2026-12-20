@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -14,11 +15,31 @@ namespace WinMirror60;
 
 public class MainForm : Form
 {
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
+
+    private const int GWL_STYLE = -16;
+    private const int WS_CAPTION = 0x00C00000;
+    private const int WS_THICKFRAME = 0x00040000;
+    private const int WS_MINIMIZEBOX = 0x00020000;
+    private const int WS_MAXIMIZEBOX = 0x00010000;
+    private const int WS_SYSMENU = 0x00080000;
+
     private Label statusLabel;
     private Button connectBtn;
     private Button rotateBtn;
     private Panel videoHost;
     private Process? ffplayProc;
+    private IntPtr ffplayHwnd = IntPtr.Zero;
     private int rotationAngle = 0;
     private CancellationTokenSource? cts;
 
@@ -71,6 +92,14 @@ public class MainForm : Form
         rotateBtn.Click += async (_, _) =>
         {
             rotationAngle = (rotationAngle + 90) % 360;
+            if (rotationAngle == 90 || rotationAngle == 270)
+            {
+                Size = new Size(920, 520);
+            }
+            else
+            {
+                Size = new Size(460, 820);
+            }
             await StartMirroringAsync();
         };
 
@@ -78,6 +107,7 @@ public class MainForm : Form
         bottomBar.Controls.Add(rotateBtn);
 
         videoHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
+        videoHost.Resize += (_, _) => ResizeEmbeddedVideo();
 
         Controls.Add(videoHost);
         Controls.Add(topBar);
@@ -85,6 +115,37 @@ public class MainForm : Form
 
         FormClosing += (_, _) => CleanupProcesses();
         Shown += async (_, _) => await StartMirroringAsync();
+    }
+
+    private void ResizeEmbeddedVideo()
+    {
+        if (ffplayHwnd != IntPtr.Zero && videoHost.Width > 0 && videoHost.Height > 0)
+        {
+            MoveWindow(ffplayHwnd, 0, 0, videoHost.Width, videoHost.Height, true);
+        }
+    }
+
+    private async Task EmbedFfplayWindowAsync(Process proc, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested && !proc.HasExited)
+        {
+            proc.Refresh();
+            if (proc.MainWindowHandle != IntPtr.Zero)
+            {
+                ffplayHwnd = proc.MainWindowHandle;
+                BeginInvoke(() =>
+                {
+                    if (ffplayHwnd == IntPtr.Zero || videoHost.IsDisposed) return;
+                    int style = GetWindowLong(ffplayHwnd, GWL_STYLE);
+                    style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+                    SetWindowLong(ffplayHwnd, GWL_STYLE, style);
+                    SetParent(ffplayHwnd, videoHost.Handle);
+                    ResizeEmbeddedVideo();
+                });
+                break;
+            }
+            await Task.Delay(50, token);
+        }
     }
 
     private async Task StartMirroringAsync()
@@ -115,11 +176,16 @@ public class MainForm : Form
         ffplayProc = Process.Start(new ProcessStartInfo
         {
             FileName = ffplayPath,
-            Arguments = $"-fflags nobuffer -flags low_delay -framedrop -strict experimental -f h264 -framerate 60 -window_title \"iPhone 60FPS USB Feed\" {vf} -i pipe:0",
+            Arguments = $"-noborder -x {videoHost.Width} -y {videoHost.Height} -fflags nobuffer -flags low_delay -framedrop -strict experimental -f h264 -framerate 60 -window_title \"iPhone 60FPS USB Feed\" {vf} -i pipe:0",
             RedirectStandardInput = true,
             UseShellExecute = false,
             CreateNoWindow = true
         });
+
+        if (ffplayProc != null)
+        {
+            _ = EmbedFfplayWindowAsync(ffplayProc, token);
+        }
 
         try
         {
@@ -300,6 +366,7 @@ public class MainForm : Form
 
     private void CleanupProcesses()
     {
+        ffplayHwnd = IntPtr.Zero;
         try { cts?.Cancel(); } catch { }
         try { ffplayProc?.Kill(true); } catch { }
     }
