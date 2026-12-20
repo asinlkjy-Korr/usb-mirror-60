@@ -12,6 +12,7 @@
     dispatch_queue_t _netQueue;
     int64_t _frameCount;
 }
+- (void)sendEncodedSampleBuffer:(CMSampleBufferRef)sampleBuffer;
 @end
 
 static void CompressionOutputCallback(void *outputCallbackRefCon, void *sourceFrameRefCon, OSStatus status, VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer) {
@@ -36,7 +37,7 @@ static void CompressionOutputCallback(void *outputCallbackRefCon, void *sourceFr
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Localhost only; usbmuxd tunnels USB to this port
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
 
     if (bind(_serverSocket, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
@@ -66,13 +67,13 @@ static void CompressionOutputCallback(void *outputCallbackRefCon, void *sourceFr
 
     NSUserDefaults *shared = [[NSUserDefaults alloc] initWithSuiteName:@"group.com.monorom.usbmirror60"];
     NSInteger bitrate = [shared integerForKey:@"targetBitrate"];
-    if (bitrate <= 0) bitrate = 20000000; // Default 20 Mbps
+    if (bitrate <= 0) bitrate = 20000000;
 
     VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264, NULL, NULL, NULL, CompressionOutputCallback, (__bridge void *)self, &_compressionSession);
     VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    
+
     int fps = 60;
     CFNumberRef fpsRef = CFNumberCreate(NULL, kCFNumberIntType, &fps);
     VTSessionSetProperty(_compressionSession, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
@@ -114,7 +115,6 @@ static void CompressionOutputCallback(void *outputCallbackRefCon, void *sourceFr
         NSMutableData *packet = [NSMutableData data];
         const uint8_t startCode[4] = {0x00, 0x00, 0x00, 0x01};
 
-        // Check for keyframe to prepend SPS/PPS
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
         BOOL isKeyframe = NO;
         if (attachments && CFArrayGetCount(attachments) > 0) {
