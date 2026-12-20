@@ -121,61 +121,77 @@ public class MainForm : Form
             CreateNoWindow = true
         });
 
-        await Task.Run(async () =>
+        try
         {
-            byte[] lenBuf = new byte[4];
-
-            while (!token.IsCancellationRequested)
+            await Task.Run(async () =>
             {
-                try
+                byte[] lenBuf = new byte[4];
+
+                while (!token.IsCancellationRequested)
                 {
-                    int deviceId = await FindConnectedUsbDeviceIdAsync(token);
-                    if (deviceId <= 0)
+                    try
                     {
-                        await Task.Delay(500, token);
-                        continue;
+                        int deviceId = await FindConnectedUsbDeviceIdAsync(token);
+                        if (deviceId <= 0)
+                        {
+                            await Task.Delay(500, token);
+                            continue;
+                        }
+
+                        using var muxClient = await ConnectToDevicePortAsync(deviceId, 2345, token);
+                        if (muxClient == null)
+                        {
+                            await Task.Delay(500, token);
+                            continue;
+                        }
+
+                        UpdateStatus("USB LIVE (Device #" + deviceId + ") • 60 FPS Stream", Color.LightGreen);
+
+                        var netStream = muxClient.GetStream();
+                        var stdin = ffplayProc!.StandardInput.BaseStream;
+
+                        while (!token.IsCancellationRequested)
+                        {
+                            await ReadExactAsync(netStream, lenBuf, 4, token);
+                            int packetLen = BinaryPrimitives.ReadInt32BigEndian(lenBuf);
+                            if (packetLen <= 0 || packetLen > 10_000_000) continue;
+
+                            byte[] payload = new byte[packetLen];
+                            await ReadExactAsync(netStream, payload, packetLen, token);
+
+                            await stdin.WriteAsync(payload, token);
+                            await stdin.FlushAsync(token);
+                        }
                     }
-
-                    using var muxClient = await ConnectToDevicePortAsync(deviceId, 2345, token);
-                    if (muxClient == null)
+                    catch (OperationCanceledException)
                     {
-                        await Task.Delay(500, token);
-                        continue;
+                        break;
                     }
-
-                    Invoke(() =>
+                    catch
                     {
-                        statusLabel.ForeColor = Color.LightGreen;
-                        statusLabel.Text = $"USB LIVE (Device #{deviceId}) • 60 FPS Stream";
-                    });
-
-                    var netStream = muxClient.GetStream();
-                    var stdin = ffplayProc!.StandardInput.BaseStream;
-
-                    while (!token.IsCancellationRequested)
-                    {
-                        await ReadExactAsync(netStream, lenBuf, 4, token);
-                        int packetLen = BinaryPrimitives.ReadInt32BigEndian(lenBuf);
-                        if (packetLen <= 0 || packetLen > 10_000_000) continue;
-
-                        byte[] payload = new byte[packetLen];
-                        await ReadExactAsync(netStream, payload, packetLen, token);
-
-                        await stdin.WriteAsync(payload, token);
-                        await stdin.FlushAsync(token);
+                        UpdateStatus("Waiting for iPhone USB broadcast...", Color.Gold);
+                        try { await Task.Delay(500, token); } catch (OperationCanceledException) { break; }
                     }
                 }
-                catch
-                {
-                    Invoke(() =>
-                    {
-                        statusLabel.ForeColor = Color.Gold;
-                        statusLabel.Text = "Waiting for iPhone USB broadcast...";
-                    });
-                    await Task.Delay(500, token);
-                }
-            }
-        }, token);
+            }, token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void UpdateStatus(string text, Color color)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                statusLabel.ForeColor = color;
+                statusLabel.Text = text;
+            });
+        }
+        catch { }
     }
 
     private static async Task<int> FindConnectedUsbDeviceIdAsync(CancellationToken token)
@@ -284,7 +300,7 @@ public class MainForm : Form
 
     private void CleanupProcesses()
     {
-        cts?.Cancel();
+        try { cts?.Cancel(); } catch { }
         try { ffplayProc?.Kill(true); } catch { }
     }
 
