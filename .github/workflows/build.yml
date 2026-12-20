@@ -64,34 +64,18 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Publish WinMirror60.exe
+      - name: Publish WinMirror60.exe (with iproxy & DLLs)
         run: |
-          dotnet publish windows/WinMirror60.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist/WinMirror60
+          dotnet publish windows/WinMirror60.csproj -c Release -r win-x64 --self-contained true -o dist/WinMirror60
 
-      - name: Bundle ffplay & libimobiledevice (iproxy)
+      - name: Bundle ffplay.exe & Package ZIP
         shell: pwsh
         run: |
-          # 1. Install FFmpeg via Chocolatey and copy standalone ffplay.exe
           choco install ffmpeg-full -y --no-progress
           $realFfplay = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg-full\tools" -Filter "ffplay.exe" -Recurse | Select-Object -First 1
           Copy-Item $realFfplay.FullName -Destination "dist/WinMirror60/ffplay.exe"
 
-          # 2. Download official iMobileDevice-net NuGet package (contains iproxy.exe + win-x64 DLLs)
-          Invoke-WebRequest -Uri "https://nuget.org" -OutFile "imobile.zip"
-          Expand-Archive -Path "imobile.zip" -DestinationPath "imobile_ext" -Force
-          Get-ChildItem -Path "imobile_ext\runtimes\win-x64\native" -Include "*.exe","*.dll" -Recurse | Copy-Item -Destination "dist/WinMirror60/" -Force
-
-          # 3. Package portable Windows ZIP
           Compress-Archive -Path "dist/WinMirror60/*" -DestinationPath "WinMirror60-Windows-x64.zip" -Force
-
-          # Download libimobiledevice Windows build (for iproxy.exe + DLLs)
-          $apiUrl = "https://github.com"
-          $release = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "GitHub-Actions" }
-          $asset = $release.assets | Where-Object { $_.name -like "*win-x64.zip" } | Select-Object -First 1
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "imobile.zip"
-          Expand-Archive -Path "imobile.zip" -DestinationPath "dist/WinMirror60" -Force
-
-          Compress-Archive -Path "dist/WinMirror60/*" -DestinationPath "WinMirror60-Windows-x64.zip"
 
       - name: Upload Windows Receiver Artifact
         uses: actions/upload-artifact@v4
