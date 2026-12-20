@@ -1,0 +1,89 @@
+name: Build iOS TrollStore IPA & Windows Receiver
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ldid for TrollStore signing
+        run: brew install ldid
+
+      - name: Build App and Broadcast Extension
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p build/Payload/USBMirror60.app/PlugIns/BroadcastExtension.appex
+
+          # Compile Main App
+          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 -fobjc-arc \
+            -framework UIKit -framework Foundation -framework ReplayKit \
+            ios/main.m -o build/Payload/USBMirror60.app/USBMirror60
+
+          cp ios/Info.plist build/Payload/USBMirror60.app/Info.plist
+
+          # Compile ReplayKit Broadcast Extension (.appex)
+          xcrun -sdk iphoneos clang -arch arm64 -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 -fobjc-arc -application-extension \
+            -framework Foundation -framework ReplayKit -framework VideoToolbox \
+            -framework CoreMedia -framework CoreVideo \
+            ios/extension/SampleHandler.m \
+            -o build/Payload/USBMirror60.app/PlugIns/BroadcastExtension.appex/BroadcastExtension
+
+          cp ios/extension/Info.plist build/Payload/USBMirror60.app/PlugIns/BroadcastExtension.appex/Info.plist
+
+          # Sign both binaries with ldid entitlements for TrollStore
+          ldid -Sios/extension/entitlements.plist \
+            build/Payload/USBMirror60.app/PlugIns/BroadcastExtension.appex/BroadcastExtension
+          ldid -Sios/entitlements.plist \
+            build/Payload/USBMirror60.app/USBMirror60
+
+          cd build && zip -r ../USBMirror60-TrollStore.ipa Payload
+
+      - name: Upload TrollStore IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: USBMirror60-TrollStore-IPA
+          path: USBMirror60-TrollStore.ipa
+
+  build-windows-app:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish WinMirror60.exe
+        run: |
+          dotnet publish windows/WinMirror60.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o dist/WinMirror60
+
+      - name: Bundle ffplay & libimobiledevice (iproxy)
+        shell: pwsh
+        run: |
+          # Download FFmpeg Essentials (for ffplay.exe)
+          Invoke-WebRequest -Uri "https://gyan.dev" -OutFile "ffmpeg.zip"
+          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_ext"
+          $ffplay = Get-ChildItem -Path "ffmpeg_ext" -Filter "ffplay.exe" -Recurse | Select-Object -First 1
+          Copy-Item $ffplay.FullName -Destination "dist/WinMirror60/ffplay.exe"
+
+          # Download libimobiledevice Windows build (for iproxy.exe + DLLs)
+          Invoke-WebRequest -Uri "https://github.com" -OutFile "imobile.zip"
+          Expand-Archive -Path "imobile.zip" -DestinationPath "dist/WinMirror60" -Force
+
+          Compress-Archive -Path "dist/WinMirror60/*" -DestinationPath "WinMirror60-Windows-x64.zip"
+
+      - name: Upload Windows Receiver Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WinMirror60-Windows-x64
+          path: WinMirror60-Windows-x64.zip
